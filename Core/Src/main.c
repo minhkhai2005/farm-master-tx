@@ -31,6 +31,7 @@
 #include "webpage.h"
 #include <ctype.h>
 #include "protocol.h"
+#include "i2c_lcd.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -55,14 +56,18 @@ typedef enum {
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+I2C_HandleTypeDef hi2c1;
+
 SPI_HandleTypeDef hspi1;
 
 TIM_HandleTypeDef htim2;
+TIM_HandleTypeDef htim3;
 
 UART_HandleTypeDef huart1;
 DMA_HandleTypeDef hdma_usart1_rx;
 
 /* USER CODE BEGIN PV */
+
 uint8_t uart_rx_buffer[UART_RX_BUFFER_SIZE];
 uint8_t busy_flag;
 uint16_t uart_rx_data_length;
@@ -74,13 +79,18 @@ esp8266_signal_queue esp8266_sig_queue;
 char link_id[2];
 esp_req_data requested_data = 0;
 nrf24l01_device radio_master;
-SensorPacket Sensor;
-ControlPacket Control;
-uint8_t tx_payload[1] = {0};
-uint8_t rx_payload[13] = {0};
-uint8_t send_cmd_to_slave = 0;
-uint8_t cmd_to_slave = 0 ;
+master_packet m_pkt;
+slave_packet s_pkt;
+volatile uint8_t new_slave_packet = 0;
+uint8_t tx_payload[MASTER_PACKET_SIZE] = {0};
+uint8_t rx_payload[SLAVE_PACKET_SIZE] = {0};
 uint8_t connected_to_server = 0;
+uint8_t refresh = 0;
+I2C_LCD_HandleTypeDef lcd1602= {
+        .hi2c = &hi2c1,
+        .address = 0x27  << 1,
+};
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -90,12 +100,97 @@ static void MX_DMA_Init(void);
 static void MX_SPI1_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_USART1_UART_Init(void);
+static void MX_I2C1_Init(void);
+static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
 int parseWifiCredentials(const char* input, char* ssid_buf, char* pass_buf, int buf_size);
 int parseServerInfo(const char* input, char* ip_buf, int ip_buf_size, char* port_buf, int port_buf_size);
-void start_pump();
-void stop_pump();
-void fetch();
+int send_get_status_request();
+int send_motor_request(motor_param param);
+int send_measure_request();
+
+int send_get_status_request(){
+  new_slave_packet = 0;
+  assemble_master_packet(&m_pkt, get_status, 0);
+  serialize_master_packet(&m_pkt, tx_payload);
+  nrf24l01_write_tx_payload(&radio_master, tx_payload, MASTER_PACKET_SIZE);
+  nrf24l01_transmit(&radio_master);
+  while (!new_slave_packet);
+  return 1;
+}
+
+int send_motor_request(motor_param param){
+  assemble_master_packet(&m_pkt, motor, param);
+  serialize_master_packet(&m_pkt, tx_payload);
+  nrf24l01_write_tx_payload(&radio_master, tx_payload, MASTER_PACKET_SIZE);
+  nrf24l01_transmit(&radio_master);
+  HAL_Delay(5);
+  send_get_status_request();
+
+  /* wait for slave process the request */
+  while (s_pkt.status == processing){
+    HAL_Delay(1);
+    send_get_status_request();
+  }
+
+  /* return the operation result */
+  return (s_pkt.status == success)?1:0;
+}
+
+int send_measure_request(){
+  assemble_master_packet(&m_pkt, measure, 0);
+  serialize_master_packet(&m_pkt, tx_payload);
+  nrf24l01_write_tx_payload(&radio_master, tx_payload, MASTER_PACKET_SIZE);
+  nrf24l01_transmit(&radio_master);
+  HAL_Delay(5);
+  send_get_status_request();
+
+  /* wait for slave process the request */
+  while (s_pkt.status == processing){
+    HAL_Delay(1);
+    send_get_status_request();
+  }
+
+  /* return the operation result */
+  return (s_pkt.status == success)?1:0;
+}
+
+void float_to_string(float v, char *buf) {
+  int int_part = (int)v;
+  int frac = (int)((v - int_part) * 100); // 2 decimal places
+  if (frac < 0) frac = -frac;
+  sprintf(buf, "%d.%02d", int_part, frac);
+}
+
+void lcd_display_info(){
+  static char temp_str[5];
+  static char humid_str[5];
+  static char moist_str[5];
+  static char p_on[] = "ON ";
+  static char p_off[] =  "OFF";
+
+  float_to_string(s_pkt.temperature, temp_str);
+  float_to_string(s_pkt.humidity, humid_str);
+  float_to_string(s_pkt.moisture, moist_str);
+
+  lcd_gotoxy(&lcd1602, 0 ,0);
+  lcd_puts(&lcd1602, "T: ");
+  lcd_gotoxy(&lcd1602, 9, 0);
+  lcd_puts(&lcd1602, "H: ");
+  lcd_gotoxy(&lcd1602, 0 ,1);
+  lcd_puts(&lcd1602, "M: ");
+  lcd_gotoxy(&lcd1602, 9, 1);
+  lcd_puts(&lcd1602, "P: ");
+
+  lcd_gotoxy(&lcd1602, 2, 0);
+  lcd_puts(&lcd1602, temp_str);
+  lcd_gotoxy(&lcd1602, 11, 0);
+  lcd_puts(&lcd1602, humid_str);
+  lcd_gotoxy(&lcd1602, 2, 1);
+  lcd_puts(&lcd1602, moist_str);
+  lcd_gotoxy(&lcd1602, 11, 1);
+  lcd_puts(&lcd1602, s_pkt.motor_status?p_on:p_off);
+}
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -136,10 +231,16 @@ int main(void)
   MX_SPI1_Init();
   MX_TIM2_Init();
   MX_USART1_UART_Init();
+  MX_I2C1_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
 
   HAL_Delay(2000);
   HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
+
+  /* lcd1602 initializing sequence */
+  lcd_init(&lcd1602);
+  lcd_display_info();
 
   /* nrf24l01 initializing sequence */
   radio_master = nrf24l01_get_default_config();
@@ -154,7 +255,7 @@ int main(void)
   radio_master.primary_rx = 0;
   radio_master.auto_retransmit_delay = nrf24l01_auto_retransmit_delay_4000us;
   radio_master.auto_retransmit_count = nrf24l01_auto_retransmit_count_15;
-  radio_master.data_pipe[0].nrf24l01_data_pipe_payload_width = 13;
+  radio_master.data_pipe[0].nrf24l01_data_pipe_payload_width = SLAVE_PACKET_SIZE;
   nrf24l01_init(&radio_master);
   nrf24l01_power_up(&radio_master);
   nrf24l01_activate_extra_features(&radio_master);
@@ -185,6 +286,12 @@ int main(void)
 
   /* start receiving data from uart */
   HAL_UARTEx_ReceiveToIdle_DMA(&huart1, uart_rx_buffer, UART_RX_BUFFER_SIZE);
+
+  HAL_TIM_Base_Start_IT(&htim3);
+
+  /* debug */
+  int status = send_measure_request();
+  /* debug */
 
   /* USER CODE END 2 */
 
@@ -224,46 +331,13 @@ int main(void)
     /*--------------------------ESP POLLING SEQUENCE--------------------------*/
 
     /*--------------------------NRF24L01 POLLING SEQUENCE---------------------*/
-    if (send_cmd_to_slave){
-      switch (cmd_to_slave) {
-        case 0x00: // start and sent TCP command to farm server
-          Control.command = 0x00;
-          serialize_control_packet(&Control, tx_payload);
-          nrf24l01_write_tx_payload(&radio_master, tx_payload, 1);
-          nrf24l01_transmit(&radio_master);
-          HAL_Delay(10);
-          // change pump status
-          deserialize_sensor_packet(rx_payload, &Sensor);
-          Sensor.motor_status = 1;
-          serialize_sensor_packet(&Sensor, rx_payload);
-          // send to farm server over TCP
-          if (connected_to_server){
-            esp8266_at_cipsend(&cmd_q, "4", 13);
-            requested_data = FETCH;
-          }
-          break;
-        case 0x01: // stop
-          Control.command = 0x01;
-          serialize_control_packet(&Control, tx_payload);
-          nrf24l01_write_tx_payload(&radio_master, tx_payload, 1);
-          nrf24l01_transmit(&radio_master);
-          HAL_Delay(10);
-          // change pump status
-          deserialize_sensor_packet(rx_payload, &Sensor);
-          Sensor.motor_status = 0;
-          serialize_sensor_packet(&Sensor, rx_payload);
-          // send to farm server over TCP
-          if (connected_to_server){
-            esp8266_at_cipsend(&cmd_q, "4", 13);
-            requested_data = FETCH;
-          }
-          break;
-        default:
-          break;
-      }
-      send_cmd_to_slave = 0;
-    }
+
     /*--------------------------NRF24L01 POLLING SEQUENCE---------------------*/
+
+    /* refresh sensor data every 1 sec */
+    if (refresh){
+
+    }
   }
   /* USER CODE END 3 */
 }
@@ -305,6 +379,40 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+}
+
+/**
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_I2C1_Init(void)
+{
+
+  /* USER CODE BEGIN I2C1_Init 0 */
+
+  /* USER CODE END I2C1_Init 0 */
+
+  /* USER CODE BEGIN I2C1_Init 1 */
+
+  /* USER CODE END I2C1_Init 1 */
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.ClockSpeed = 100000;
+  hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
+  hi2c1.Init.OwnAddress1 = 0;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN I2C1_Init 2 */
+
+  /* USER CODE END I2C1_Init 2 */
+
 }
 
 /**
@@ -391,6 +499,51 @@ static void MX_TIM2_Init(void)
 }
 
 /**
+  * @brief TIM3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM3_Init(void)
+{
+
+  /* USER CODE BEGIN TIM3_Init 0 */
+
+  /* USER CODE END TIM3_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM3_Init 1 */
+
+  /* USER CODE END TIM3_Init 1 */
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 62499;
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 1151;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM3_Init 2 */
+
+  /* USER CODE END TIM3_Init 2 */
+
+}
+
+/**
   * @brief USART1 Initialization Function
   * @param None
   * @retval None
@@ -463,9 +616,6 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOA, NRF24L01_CE_Pin|NRF24L01_CSN_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, LCD_CS_Pin|LCD_BL_Pin, GPIO_PIN_RESET);
-
   /*Configure GPIO pin : LED_Pin */
   GPIO_InitStruct.Pin = LED_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
@@ -485,18 +635,6 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-
-  /*Configure GPIO pins : LCD_RST_Pin LCD_DC_Pin */
-  GPIO_InitStruct.Pin = LCD_RST_Pin|LCD_DC_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
-  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
-
-  /*Configure GPIO pins : LCD_CS_Pin LCD_BL_Pin */
-  GPIO_InitStruct.Pin = LCD_CS_Pin|LCD_BL_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* EXTI interrupt init*/
   HAL_NVIC_SetPriority(EXTI0_IRQn, 1, 0);
@@ -582,13 +720,13 @@ void handle_esp_report_ipd_packet(esp8266_signal * sig) {
     }
   }
   else if (strstr(sig->parameters.array[2], "START PUMP") != 0){
-    start_pump();
+    // todo: handle this request from server
   }
   else if (strstr(sig->parameters.array[2], "STOP PUMP") != 0){
-    stop_pump();
+    // todo: handle this request from server
   }
   else if (strstr(sig->parameters.array[2], "FETCH") != 0){
-    fetch();
+    // todo: handle this request from server
   }
 }
 
@@ -770,51 +908,37 @@ int parseServerInfo(const char* input, char* ip_buf, int ip_buf_size, char* port
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
   if (GPIO_Pin == NRF24L01_IRQ_Pin) {
-    nrf24l01_read_rx_payload(&radio_master, rx_payload, 13);
     static uint8_t status = 0;
     nrf24l01_read_register(&radio_master, STATUS, &status, 1);
     if (READ_BIT(status, MAX_RT)){
       nrf24l01_clear_interrupt_flag(&radio_master, nrf24l01_maximum_retransmitted);
+      // handler maximum retransmitted case here
+
     }
     if (READ_BIT(status, RX_DR)){
       nrf24l01_clear_interrupt_flag(&radio_master, nrf24l01_irq_rx_data_ready);
+      nrf24l01_read_rx_payload(&radio_master, rx_payload, SLAVE_PACKET_SIZE);
+      deserialize_slave_packet(&s_pkt, rx_payload);
+      new_slave_packet = 1;
     }
     if (READ_BIT(status, TX_DS)){
       nrf24l01_clear_interrupt_flag(&radio_master, nrf24l01_irq_tx_data_sent);
+      // handler tx data sent case here
+
     }
   }
   else if (GPIO_Pin == BUTTON_ON_Pin){
-    send_cmd_to_slave = 1;
-    cmd_to_slave = 0x00;
+
   }
   else if (GPIO_Pin == BUTTON_OFF_Pin){
-    send_cmd_to_slave = 1;
-    cmd_to_slave = 0x01;
+
   }
 }
 
-void start_pump(){
-  // send start pump command to slave...
-  Control.command = 0x00;
-  deserialize_control_packet(tx_payload, &Control);
-  nrf24l01_write_tx_payload(&radio_master, tx_payload, 1);
-  nrf24l01_transmit(&radio_master);
-}
-
-void stop_pump(){
-  // send stop pump command to slave...
-  Control.command = 0x01;
-  deserialize_control_packet(tx_payload, &Control);
-  nrf24l01_write_tx_payload(&radio_master, tx_payload, 1);
-  nrf24l01_transmit(&radio_master);
-}
-
-void fetch(){
-  // send fetch command to slave
-  Control.command = 0x02;
-  deserialize_control_packet(tx_payload, &Control);
-  nrf24l01_write_tx_payload(&radio_master, tx_payload, 1);
-  nrf24l01_transmit(&radio_master);
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){
+  if (htim->Instance == htim3.Instance){
+    refresh = 1;
+  }
 }
 
 /* USER CODE END 4 */

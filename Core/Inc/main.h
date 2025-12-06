@@ -72,14 +72,6 @@ void Error_Handler(void);
 #define NRF24L01_IRQ_EXTI_IRQn EXTI3_IRQn
 #define NRF24L01_CSN_Pin GPIO_PIN_4
 #define NRF24L01_CSN_GPIO_Port GPIOA
-#define LCD_RST_Pin GPIO_PIN_0
-#define LCD_RST_GPIO_Port GPIOB
-#define LCD_DC_Pin GPIO_PIN_1
-#define LCD_DC_GPIO_Port GPIOB
-#define LCD_CS_Pin GPIO_PIN_10
-#define LCD_CS_GPIO_Port GPIOB
-#define LCD_BL_Pin GPIO_PIN_11
-#define LCD_BL_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
 #define UART_RX_BUFFER_SIZE 1024
