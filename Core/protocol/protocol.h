@@ -9,38 +9,57 @@
 #define INC_PROTOCOL_H_
 
 #include <stdint.h>
+#define SLAVE_PACKET_SIZE 17
+#define MASTER_PACKET_SIZE 8
 
-#define PIPE_DATA 1
-#define SERIALIZED_SIZE 13
+typedef enum {
+		idle = 0,
+		processing,
+		success,
+		error,
+}slave_status;
 
-typedef enum{
-		CMD_NODE = 0,
-		CMD_MOTOR_RUN,
-		CMD_MOTOR_STOP,
-}CommandType;
+typedef enum {
+		get_status = 0,
+		motor,
+		measure,
+}master_cmd;
 
-#pragma pack(push, 1)
+typedef enum {
+		motor_off = 0,
+		motor_on,
+}motor_param;
 
-typedef struct{
+typedef struct {
+		slave_status status;
 		float temperature;
 		float humidity;
 		float moisture;
 		uint8_t motor_status;
-}SensorPacket;
+}slave_packet;
+
+typedef struct {
+		master_cmd cmd;
+		motor_param param;
+}master_packet;
 
 typedef struct{
-		uint8_t command;
-}ControlPacket;
 
-#pragma pack(pop)
+}master;
 
-//Sensor node
-void Protocol_Assemble_Sensor_Packet(SensorPacket *, float , float , float, uint8_t );
-//Control node
-void Protocol_Assemble_Control_Packet(ControlPacket *pkt, uint8_t command);
-void serialize_sensor_packet(const SensorPacket *pkt, uint8_t *buffer);
-void deserialize_sensor_packet(const uint8_t *buffer, SensorPacket *pkt);
-void serialize_control_packet(const ControlPacket *pkt, uint8_t* buffer);
-void deserialize_control_packet(const uint8_t* buffer, ControlPacket* pkt);
+typedef struct{
+		slave_status status;
+		void (*get_status_handler) (void);
+		void (*motor_handler)(motor_param);
+		void (*measure_handler)(void);
+}slave;
+
+void slave_init(slave* s, void (*get)(void), void (*motor)(motor_param), void(*measure)(void));
+void assemble_master_packet(master_packet*, const master_cmd, const motor_param);
+void assemble_slave_packet(slave_packet*, const slave_status ,const float ,const float ,const float ,const uint8_t);
+void serialize_master_packet(const master_packet*, uint8_t*);
+void deserialize_master_packet(master_packet*, const uint8_t*);
+void serialize_slave_packet(const slave_packet*, uint8_t*);
+void deserialize_slave_packet(slave_packet*, const uint8_t*);
 
 #endif /* INC_PROTOCOL_H_ */

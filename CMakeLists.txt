@@ -54,6 +54,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
         Core/wifi/str_parser.c
         Core/wifi/str_queue.c
         Core/protocol/protocol.c
+        Core/lcd1602/i2c_lcd.c
 )
 
 # Add include paths
@@ -63,6 +64,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         Core/wifi
         Core/web
         Core/protocol
+        Core/lcd1602
 )
 
 # Add project symbols (macros)
