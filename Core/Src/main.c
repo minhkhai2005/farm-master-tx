@@ -43,6 +43,20 @@ typedef enum {
     FARM_HANDSHAKE,
     FETCH,
 }esp_req_data;
+
+typedef enum {
+    NO_REQ_FROM_SERVER = -1,
+    START_PUMP = 0,
+    STOP_PUMP,
+    GET_DATA,
+}server_req;
+
+typedef enum{
+    operation_fail = 0,
+    operation_success,
+    operation_no_response,
+    operation_timeout,
+}operation_result;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -81,15 +95,18 @@ esp_req_data requested_data = 0;
 nrf24l01_device radio_master;
 master_packet m_pkt;
 slave_packet s_pkt;
-volatile uint8_t new_slave_packet = 0;
+volatile uint8_t tx_data_sent = 0;
+volatile uint8_t max_retrasmitted = 0;
 uint8_t tx_payload[MASTER_PACKET_SIZE] = {0};
 uint8_t rx_payload[SLAVE_PACKET_SIZE] = {0};
+uint8_t tcp_payload[SLAVE_PACKET_SIZE] = {0};
 uint8_t connected_to_server = 0;
 uint8_t refresh = 0;
 I2C_LCD_HandleTypeDef lcd1602= {
         .hi2c = &hi2c1,
         .address = 0x27  << 1,
 };
+server_req request_from_server = NO_REQ_FROM_SERVER;
 
 /* USER CODE END PV */
 
@@ -105,54 +122,91 @@ static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
 int parseWifiCredentials(const char* input, char* ssid_buf, char* pass_buf, int buf_size);
 int parseServerInfo(const char* input, char* ip_buf, int ip_buf_size, char* port_buf, int port_buf_size);
-int send_get_status_request();
-int send_motor_request(motor_param param);
-int send_measure_request();
+operation_result send_get_status_request();
+operation_result send_motor_request(motor_param param);
+operation_result send_measure_request();
 
-int send_get_status_request(){
-  new_slave_packet = 0;
+operation_result send_get_status_request(){
+  max_retrasmitted = 0;
   assemble_master_packet(&m_pkt, get_status, 0);
   serialize_master_packet(&m_pkt, tx_payload);
   nrf24l01_write_tx_payload(&radio_master, tx_payload, MASTER_PACKET_SIZE);
   nrf24l01_transmit(&radio_master);
-  while (!new_slave_packet);
-  return 1;
+  while (max_retrasmitted==0 && tx_data_sent == 0);
+  return max_retrasmitted?operation_success:operation_fail;
 }
 
-int send_motor_request(motor_param param){
+operation_result send_motor_request(motor_param param){
+  max_retrasmitted = 0;
+
+  /* send motor request to slave */
   assemble_master_packet(&m_pkt, motor, param);
   serialize_master_packet(&m_pkt, tx_payload);
   nrf24l01_write_tx_payload(&radio_master, tx_payload, MASTER_PACKET_SIZE);
   nrf24l01_transmit(&radio_master);
-  HAL_Delay(5);
-  send_get_status_request();
+  HAL_Delay(100);
 
   /* wait for slave process the request */
-  while (s_pkt.status == processing){
-    HAL_Delay(1);
+  /* 10 second timeout */
+  uint32_t timeout = 100;
+  do {
+    /* the slave didn't reponse, cancel the request => operation fail to execute */
+    if (max_retrasmitted){
+      s_pkt.status = error;
+      return operation_no_response;
+    }
+
+    /* the slave couldn't handle the request in time => operation fail to execute */
+    if (timeout == 0){
+      s_pkt.status = error;
+      return operation_timeout;
+    }
+
     send_get_status_request();
+    HAL_Delay(100);
+    timeout -= 1;
   }
+  while (s_pkt.status == processing);
 
   /* return the operation result */
-  return (s_pkt.status == success)?1:0;
+  return (s_pkt.status == success)?operation_success:operation_fail;
 }
 
-int send_measure_request(){
+operation_result send_measure_request(){
+  max_retrasmitted = 0;
+
+  /* send motor request to slave */
   assemble_master_packet(&m_pkt, measure, 0);
   serialize_master_packet(&m_pkt, tx_payload);
   nrf24l01_write_tx_payload(&radio_master, tx_payload, MASTER_PACKET_SIZE);
   nrf24l01_transmit(&radio_master);
-  HAL_Delay(5);
-  send_get_status_request();
+  HAL_Delay(100);
 
   /* wait for slave process the request */
-  while (s_pkt.status == processing){
-    HAL_Delay(1);
+  /* 1 second timeout */
+  uint32_t timeout = 10;
+  do {
+    /* the slave didn't reponse, cancel the request => operation fail to execute */
+    if (max_retrasmitted){
+      s_pkt.status = error;
+      return operation_no_response;
+    }
+
+    /* the slave couldn't handle the request in time => operation fail to execute */
+    if (timeout == 0){
+      s_pkt.status = error;
+      return operation_timeout;
+    }
+
     send_get_status_request();
+    HAL_Delay(100);
+    timeout -= 1;
   }
+  while (s_pkt.status == processing);
+
 
   /* return the operation result */
-  return (s_pkt.status == success)?1:0;
+  return (s_pkt.status == success)?operation_success:operation_fail;
 }
 
 void float_to_string(float v, char *buf) {
@@ -162,7 +216,8 @@ void float_to_string(float v, char *buf) {
   sprintf(buf, "%d.%02d", int_part, frac);
 }
 
-void lcd_display_info(){
+void lcd_show_info(){
+  lcd_clear(&lcd1602);
   static char temp_str[5];
   static char humid_str[5];
   static char moist_str[5];
@@ -190,6 +245,52 @@ void lcd_display_info(){
   lcd_puts(&lcd1602, moist_str);
   lcd_gotoxy(&lcd1602, 11, 1);
   lcd_puts(&lcd1602, s_pkt.motor_status?p_on:p_off);
+}
+
+void lcd_show_processing(){
+  lcd_clear(&lcd1602);
+  lcd_gotoxy(&lcd1602, 0, 0);
+  lcd_puts(&lcd1602, "Proccessing...");
+}
+
+void lcd_show_no_response(){
+  lcd_clear(&lcd1602);
+  lcd_gotoxy(&lcd1602, 0, 0);
+  lcd_puts(&lcd1602, "No response");
+  lcd_gotoxy(&lcd1602, 0, 1);
+  lcd_puts(&lcd1602, "from slave");
+}
+
+void lcd_show_error(){
+  lcd_clear(&lcd1602);
+  lcd_gotoxy(&lcd1602, 0, 0);
+  lcd_puts(&lcd1602, "Error!");
+};
+
+void lcd_show_timeout(){
+  lcd_clear(&lcd1602);
+  lcd_gotoxy(&lcd1602, 0, 0);
+  lcd_puts(&lcd1602, "Timeout!");
+}
+
+void lcd_show_operation_result(operation_result op_r){
+  switch (op_r) {
+    case operation_fail:
+      lcd_show_error();
+      break;
+    case operation_success:
+      lcd_show_info();
+      break;
+    case operation_timeout:
+      lcd_show_timeout();
+      break;
+    case operation_no_response:
+      lcd_show_no_response();
+      break;
+    default:
+      break;
+      return;
+  }
 }
 /* USER CODE END PFP */
 
@@ -236,11 +337,10 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
   HAL_Delay(2000);
-  HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
 
   /* lcd1602 initializing sequence */
   lcd_init(&lcd1602);
-  lcd_display_info();
+  lcd_clear(&lcd1602);
 
   /* nrf24l01 initializing sequence */
   radio_master = nrf24l01_get_default_config();
@@ -289,8 +389,11 @@ int main(void)
 
   HAL_TIM_Base_Start_IT(&htim3);
 
+  HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET); // turn on led indicates initialization is done.
+
   /* debug */
-  int status = send_measure_request();
+//  int status = send_measure_request();
+//  status = send_get_status_request();
   /* debug */
 
   /* USER CODE END 2 */
@@ -331,14 +434,51 @@ int main(void)
     /*--------------------------ESP POLLING SEQUENCE--------------------------*/
 
     /*--------------------------NRF24L01 POLLING SEQUENCE---------------------*/
-
-    /*--------------------------NRF24L01 POLLING SEQUENCE---------------------*/
+    if (request_from_server != NO_REQ_FROM_SERVER){
+      lcd_show_processing();
+      switch (request_from_server) {
+        case START_PUMP:{
+          operation_result op_r = send_motor_request(motor_on);
+          lcd_show_operation_result(op_r);
+          // send op_r to server over tcp
+          if (connected_to_server){
+            serialize_slave_packet(&s_pkt, tcp_payload);
+            esp8266_at_cipsend(&cmd_q, "4", SLAVE_PACKET_SIZE);
+          }
+          break;
+        }
+        case STOP_PUMP:{
+          operation_result op_r = send_motor_request(motor_off);
+          lcd_show_operation_result(op_r);
+          // send op_r to server over tcp
+          if (connected_to_server){
+            serialize_slave_packet(&s_pkt, tcp_payload);
+            esp8266_at_cipsend(&cmd_q, "4", SLAVE_PACKET_SIZE);
+          }
+          break;
+        }
+        case GET_DATA:{
+          lcd_show_operation_result(send_measure_request());
+          if (connected_to_server){
+            serialize_slave_packet(&s_pkt, tcp_payload);
+            esp8266_at_cipsend(&cmd_q, "4", SLAVE_PACKET_SIZE);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      request_from_server = NO_REQ_FROM_SERVER;
+    }
 
     /* refresh sensor data every 1 sec */
     if (refresh){
-
+      lcd_show_operation_result(send_measure_request());
+      refresh = 0;
     }
   }
+    /*--------------------------NRF24L01 POLLING SEQUENCE---------------------*/
+
   /* USER CODE END 3 */
 }
 
@@ -721,12 +861,18 @@ void handle_esp_report_ipd_packet(esp8266_signal * sig) {
   }
   else if (strstr(sig->parameters.array[2], "START PUMP") != 0){
     // todo: handle this request from server
+    request_from_server = START_PUMP;
+    requested_data = FETCH;
   }
   else if (strstr(sig->parameters.array[2], "STOP PUMP") != 0){
     // todo: handle this request from server
+    request_from_server = STOP_PUMP;
+    requested_data = FETCH;
   }
   else if (strstr(sig->parameters.array[2], "FETCH") != 0){
     // todo: handle this request from server
+    request_from_server = GET_DATA;
+    requested_data = FETCH;
   }
 }
 
@@ -749,7 +895,7 @@ void handle_esp_report_waiting_data(esp8266_signal * sig) {
       busy_flag = 1;
       break;
     case FETCH:
-      HAL_UART_Transmit(esp8266_uart, rx_payload, 13, 1000);
+      HAL_UART_Transmit(esp8266_uart, tcp_payload, SLAVE_PACKET_SIZE, 1000);
       busy_flag = 1;
       break;
     default:
@@ -913,31 +1059,33 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
     if (READ_BIT(status, MAX_RT)){
       nrf24l01_clear_interrupt_flag(&radio_master, nrf24l01_maximum_retransmitted);
       // handler maximum retransmitted case here
-
+      max_retrasmitted = 1;
     }
     if (READ_BIT(status, RX_DR)){
       nrf24l01_clear_interrupt_flag(&radio_master, nrf24l01_irq_rx_data_ready);
       nrf24l01_read_rx_payload(&radio_master, rx_payload, SLAVE_PACKET_SIZE);
       deserialize_slave_packet(&s_pkt, rx_payload);
-      new_slave_packet = 1;
     }
     if (READ_BIT(status, TX_DS)){
       nrf24l01_clear_interrupt_flag(&radio_master, nrf24l01_irq_tx_data_sent);
       // handler tx data sent case here
-
+      tx_data_sent = 1;
     }
   }
   else if (GPIO_Pin == BUTTON_ON_Pin){
-
+    request_from_server = START_PUMP;
   }
   else if (GPIO_Pin == BUTTON_OFF_Pin){
-
+    request_from_server = STOP_PUMP;
   }
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){
   if (htim->Instance == htim3.Instance){
     refresh = 1;
+    /* debug */
+//    HAL_TIM_Base_Stop_IT(&htim3);
+    /* debug */
   }
 }
 
